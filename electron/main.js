@@ -2,13 +2,29 @@ const { app, BrowserWindow, ipcMain } = require("electron");
 const path = require("path");
 const os = require("os");
 const fs = require("fs");
-const { exec } = require("child_process");
+const { execFile } = require("child_process");
 const { promisify } = require("util");
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const CONFIG_DIR = path.join(os.homedir(), ".config", "ubuntu-vulkan-ui");
 const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
+const GAMES_DIR = path.join(os.homedir(), "games");
+
+// A game's prefix, under ~/games. The name comes from the renderer: a bare
+// directory name only, so it can't reach outside (e.g. "../..").
+function gameDirOf(gameName) {
+  if (
+    typeof gameName !== "string" ||
+    !gameName ||
+    gameName === "." ||
+    gameName === ".." ||
+    gameName !== path.basename(gameName)
+  ) {
+    throw new Error(`Invalid game name: ${gameName}`);
+  }
+  return path.join(GAMES_DIR, gameName);
+}
 
 function scanGamesDirectory() {
   const gamesDir = path.join(os.homedir(), "games");
@@ -112,12 +128,13 @@ ipcMain.handle("get-games", async () => {
 ipcMain.handle(
   "add-game",
   async (event, gameName, installerPath, gameFolder) => {
-    const gamesDir = path.join(os.homedir(), "games");
-    const gameDir = path.join(gamesDir, gameName);
+    const gameDir = gameDirOf(gameName);
+    const env = { ...process.env, WINEPREFIX: gameDir };
 
-    await execAsync(`mkdir -p "${gameDir}"`);
-    await execAsync(`WINEPREFIX="${gameDir}" winecfg`);
-    await execAsync(`WINEPREFIX="${gameDir}" wine "${installerPath}"`);
+    // Arguments, not a shell line: the paths come from the renderer.
+    await fs.promises.mkdir(gameDir, { recursive: true });
+    await execFileAsync("winecfg", [], { env });
+    await execFileAsync("wine", [installerPath], { env });
 
     const config = getConfig();
     const gameConfig = {
@@ -134,16 +151,31 @@ ipcMain.handle(
 );
 
 ipcMain.handle("run-game", async (event, gameName, executable, showFps, gameFolder) => {
-  const gameDir = path.join(os.homedir(), "games", gameName);
+  const gameDir = gameDirOf(gameName);
+  const env = {
+    ...process.env,
+    __NV_PRIME_RENDER_OFFLOAD: "1",
+    __GLX_VENDOR_LIBRARY_NAME: "nvidia",
+    MESA_VK_DEVICE_SELECT: "1",
+    MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE: "0",
+    WINEPREFIX: gameDir,
+  };
 
-  let command;
+  let command, args;
   if (showFps) {
-    command = `cd "${gameFolder}" && __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia MESA_VK_DEVICE_SELECT=1 MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=0 MANGOHUD=1 MANGOHUD_DLSYM=1 MANGOHUD_CONFIG=fps,gpuload,gpu_temp mangohud WINEPREFIX="${gameDir}" wine "${executable}"`;
+    Object.assign(env, {
+      MANGOHUD: "1",
+      MANGOHUD_DLSYM: "1",
+      MANGOHUD_CONFIG: "fps,gpuload,gpu_temp",
+    });
+    [command, args] = ["mangohud", ["wine", executable]];
   } else {
-    command = `cd "${gameFolder}" && __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia MESA_VK_DEVICE_SELECT=1 MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE=0 DXVK_HUD=fps,gpuload,devinfo WINEPREFIX="${gameDir}" wine "${executable}"`;
+    env.DXVK_HUD = "fps,gpuload,devinfo";
+    [command, args] = ["wine", [executable]];
   }
 
-  exec(command, (error, stdout, stderr) => {
+  // Arguments, not a shell line: the paths come from the renderer.
+  execFile(command, args, { cwd: gameFolder || undefined, env }, (error) => {
     if (error) {
       console.error(`Error running game: ${error}`);
     }
@@ -153,9 +185,9 @@ ipcMain.handle("run-game", async (event, gameName, executable, showFps, gameFold
 });
 
 ipcMain.handle("delete-game", async (event, gameName) => {
-  const gameDir = path.join(os.homedir(), "games", gameName);
+  const gameDir = gameDirOf(gameName);
 
-  await execAsync(`rm -rf "${gameDir}"`);
+  await fs.promises.rm(gameDir, { recursive: true, force: true });
 
   const config = getConfig();
   config.games = config.games.filter((game) => game.name !== gameName);
